@@ -35,6 +35,15 @@ function hidePageStatus() {
   document.getElementById('pageStatus').style.display = 'none';
 }
 
+// Disable Start while a run started from this popup is active.
+// Optional #stopDeletion button is shown/hidden alongside it.
+function setRunning(running) {
+  const start = document.getElementById('startDeletion');
+  const stop = document.getElementById('stopDeletion');
+  if (start) start.disabled = running;
+  if (stop) stop.style.display = running ? '' : 'none';
+}
+
 // ============================================================================
 // Platform Management
 // ============================================================================
@@ -48,10 +57,8 @@ function setPlatform(platformId) {
   currentPlatform = platformId;
   chrome.storage.local.set({ currentPlatform: platformId });
 
-  // Update theme
   document.body.className = `theme-${platformId}`;
 
-  // Update UI
   document.querySelectorAll('.platform-btn').forEach(btn => {
     btn.classList.remove('active');
   });
@@ -62,7 +69,6 @@ function setPlatform(platformId) {
     button.classList.add('active');
   }
 
-  // Re-check current page
   checkCurrentPage();
 }
 
@@ -78,30 +84,31 @@ async function restoreState() {
   const {
     deleteCounter,
     isDeleting,
-    deleteType,
     excludeOwnPosts,
     currentPlatform: savedPlatform
   } = await chrome.storage.local.get([
     'deleteCounter',
     'isDeleting',
-    'deleteType',
     'excludeOwnPosts',
     'currentPlatform'
   ]);
 
-  // Restore platform selection
+  // setPlatform also triggers checkCurrentPage
   if (savedPlatform && PlatformRegistry.has(savedPlatform)) {
     setPlatform(savedPlatform);
+  } else {
+    checkCurrentPage();
   }
 
-  // Restore counter if deletion is in progress
   if (isDeleting && deleteCounter !== undefined) {
     showProgress();
-    updateCounter(deleteCounter);
+    document.getElementById('deleteCounter').textContent = deleteCounter;
     showStatus(`Deleting items... Keep tab open!`, 'info');
+    // Show Stop (if present) but leave Start enabled in case the stored flag is stale
+    const stop = document.getElementById('stopDeletion');
+    if (stop) stop.style.display = '';
   }
 
-  // Restore checkbox state
   if (excludeOwnPosts !== undefined) {
     document.getElementById('excludeOwnPosts').checked = excludeOwnPosts;
   }
@@ -111,10 +118,14 @@ async function restoreState() {
 // Page Detection
 // ============================================================================
 
-async function checkCurrentPage() {
+async function getActiveTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab;
+}
 
-  if (!tab.url) return;
+async function checkCurrentPage() {
+  const tab = await getActiveTab();
+  if (!tab || !tab.url) return;
 
   const platform = getCurrentPlatform();
   if (!platform) return;
@@ -134,12 +145,29 @@ async function checkCurrentPage() {
   }
 }
 
+// Resolves when the tab finishes loading (or after a timeout), instead of a blind 3s wait
+function waitForTabLoad(tabId, timeout = 15000) {
+  return new Promise((resolve) => {
+    let timer;
+    const listener = (updatedTabId, info) => {
+      if (updatedTabId === tabId && info.status === 'complete') done();
+    };
+    function done() {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
+    }
+    timer = setTimeout(done, timeout);
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
 // ============================================================================
 // Navigation
 // ============================================================================
 
 async function navigateToActivityPage(type) {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = await getActiveTab();
   const platform = getCurrentPlatform();
 
   if (!platform) {
@@ -147,7 +175,6 @@ async function navigateToActivityPage(type) {
     return;
   }
 
-  // Check if platform requires manual navigation
   if (platform.requiresManualNavigation()) {
     const instructions = platform.getManualNavigationInstructions(type);
     showStatus(instructions, 'info');
@@ -155,7 +182,6 @@ async function navigateToActivityPage(type) {
     return;
   }
 
-  // Auto-navigate for platforms that support it
   const urls = platform.getUrls();
   const activityUrl = urls[type];
 
@@ -164,28 +190,39 @@ async function navigateToActivityPage(type) {
     return;
   }
 
-  showStatus(`Navigating to ${platform.name}...`, 'info');
-  await chrome.tabs.update(tab.id, { url: activityUrl });
-
-  // Save the selected type to storage so we know what the user wants to delete
+  // Save the selected type first so it can't be lost if navigation interrupts the popup
   await chrome.storage.local.set({ selectedType: type });
 
-  setTimeout(() => {
-    showStatus(`Ready! Now click "Start Deleting" in Step 2`, 'success');
-    if (platform.id === 'tiktok') {
-      showPageStatus(`✓ On TikTok Explore - ready to delete ${type}`, true);
-    } else {
-      showPageStatus(`✓ You are on the ${type === 'comments' ? 'Comments' : 'Reactions'} page`, true);
-    }
-  }, 3000);
+  showStatus(`Navigating to ${platform.name}...`, 'info');
+  const loaded = waitForTabLoad(tab.id);
+  await chrome.tabs.update(tab.id, { url: activityUrl });
+  await loaded;
+
+  showStatus(`Ready! Now click "Start Deleting" in Step 2`, 'success');
+  if (platform.id === 'tiktok') {
+    showPageStatus(`✓ On TikTok Explore - ready to delete ${type}`, true);
+  } else {
+    showPageStatus(`✓ You are on the ${type === 'comments' ? 'Comments' : 'Reactions'} page`, true);
+  }
 }
 
 // ============================================================================
 // Deletion Process
 // ============================================================================
 
+// Prefer what the URL says when it's unambiguous (Facebook); otherwise use the stored choice.
+// TikTok's detectors overlap, so it always falls back to storage.
+async function resolveType(url, detection) {
+  const isComments = detection.comments(url);
+  const isReactions = detection.reactions(url);
+  if (isComments !== isReactions) return isComments ? 'comments' : 'reactions';
+
+  const { selectedType } = await chrome.storage.local.get(['selectedType']);
+  return selectedType || 'comments';
+}
+
 async function startDeletion() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = await getActiveTab();
   const platform = getCurrentPlatform();
 
   if (!platform) {
@@ -195,21 +232,16 @@ async function startDeletion() {
 
   const detection = platform.getPageDetection();
 
-  // Check if we're on the correct platform's activity page
-  if (!tab.url || !detection.anyActivity(tab.url)) {
+  if (!tab || !tab.url || !detection.anyActivity(tab.url)) {
     showStatus('Please navigate to the activity page first using Step 1!', 'error');
     return;
   }
 
   const excludeOwnPosts = document.getElementById('excludeOwnPosts').checked;
+  const type = await resolveType(tab.url, detection);
 
-  // Get the type that the user selected (stored when they clicked "Go to ... Page")
-  const storage = await chrome.storage.local.get(['selectedType']);
-  let type = storage.selectedType || 'comments'; // Default to comments if not set
+  console.log('Deleting type:', type);
 
-  console.log('Using selected type from storage:', type);
-
-  // Save state
   await chrome.storage.local.set({
     isDeleting: true,
     deleteType: type,
@@ -221,6 +253,7 @@ async function startDeletion() {
   showStatus(`Deleting items... Keep tab open!`, 'info');
   showProgress();
   updateCounter(0);
+  setRunning(true);
 
   await executeCleanup(type, tab.id, excludeOwnPosts, platform);
 }
@@ -229,74 +262,85 @@ async function executeCleanup(type, tabId, excludeOwnPosts, platform) {
   console.log('executeCleanup called with:', { platformId: platform.id, type, tabId });
 
   try {
-    // Special handling for TikTok comments - uses background script orchestration
+    // TikTok comments: orchestrated by the background service worker
     if (platform.id === 'tiktok' && type === 'comments') {
-      console.log('✅ Using background script orchestration for TikTok comments');
-
       chrome.runtime.sendMessage({
         action: 'startTikTokCommentDeletion',
         tabId: tabId
       }, (response) => {
-        if (response && response.started) {
-          console.log('✅ Background orchestration started');
-        } else {
+        if (chrome.runtime.lastError || !(response && response.started)) {
           console.error('❌ Failed to start background orchestration');
           showStatus('Error: Could not start comment deletion', 'error');
-        }
-      });
-
-      // Set up message listener for counter updates from background script
-      chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-        if (message.type === 'updateCounter') {
-          updateCounter(message.count);
-        } else if (message.type === 'finished') {
-          updateCounter(message.count);
-          showStatus(`Completed! Deleted ${message.count} comments.`, 'success');
+          setRunning(false);
           chrome.storage.local.set({ isDeleting: false });
         }
       });
-
       return;
     }
 
-    // Regular approach for everything else (including TikTok reactions)
+    // Everything else: inject the platform cleanup function into the page
     const cleanupFunc = platform.getCleanupFunction();
 
-    console.log('Injecting cleanup script for', platform.name, 'type:', type);
-
-    const result = await chrome.scripting.executeScript({
+    await chrome.scripting.executeScript({
       target: { tabId: tabId },
       func: cleanupFunc,
       args: [type, excludeOwnPosts]
     });
 
-    console.log('Script injection result:', result);
-
-    // Set up message listener for counter updates
-    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      if (message.type === 'updateCounter') {
-        updateCounter(message.count);
-      } else if (message.type === 'finished') {
-        updateCounter(message.count);
-        showStatus(`Completed! Deleted ${message.count} items.`, 'success');
-        // Clear deletion state
-        chrome.storage.local.set({ isDeleting: false });
-      }
-    });
   } catch (error) {
     console.error('Script injection error:', error);
     showStatus(`Error: ${error.message}`, 'error');
-    // Clear deletion state on error
+    setRunning(false);
     chrome.storage.local.set({ isDeleting: false });
   }
+}
+
+async function stopDeletion() {
+  const tab = await getActiveTab();
+  const platform = getCurrentPlatform();
+
+  try {
+    // TikTok comment orchestration lives in the background worker
+    chrome.runtime.sendMessage({ action: 'stopDeletion' }, () => void chrome.runtime.lastError);
+
+    // In-page cleanup loops check window.stopDeleting
+    if (tab && platform && tab.url && platform.getPageDetection().onSite(tab.url)) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => { window.stopDeleting = true; }
+      });
+    }
+  } catch (error) {
+    console.error('Stop error:', error);
+  }
+
+  setRunning(false);
+  chrome.storage.local.set({ isDeleting: false });
+  showStatus('Stopped.', 'info');
 }
 
 // ============================================================================
 // Event Listeners
 // ============================================================================
 
+// Single, permanent listener (previously one was added per run, so counters
+// fired multiple times, and a reopened popup never received updates).
+function setupMessageListener() {
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message.type === 'updateCounter') {
+      showProgress();
+      updateCounter(message.count);
+    } else if (message.type === 'finished') {
+      showProgress();
+      updateCounter(message.count);
+      showStatus(`Completed! Deleted ${message.count} items.`, 'success');
+      setRunning(false);
+      chrome.storage.local.set({ isDeleting: false });
+    }
+  });
+}
+
 function setupEventListeners() {
-  // Platform switcher buttons
   const platformIds = PlatformRegistry.getAllIds();
   platformIds.forEach(platformId => {
     const capitalizedId = platformId.charAt(0).toUpperCase() + platformId.slice(1);
@@ -306,7 +350,6 @@ function setupEventListeners() {
     }
   });
 
-  // Navigation buttons
   document.getElementById('navigateComments').addEventListener('click', async () => {
     hidePageStatus();
     await navigateToActivityPage('comments');
@@ -317,15 +360,22 @@ function setupEventListeners() {
     await navigateToActivityPage('reactions');
   });
 
-  // Start deletion button
   document.getElementById('startDeletion').addEventListener('click', startDeletion);
+
+  // Persist the checkbox as soon as it changes, not only at start
+  document.getElementById('excludeOwnPosts').addEventListener('change', (e) => {
+    chrome.storage.local.set({ excludeOwnPosts: e.target.checked });
+  });
+
+  // Optional stop button (add <button id="stopDeletion">Stop</button> to popup.html)
+  const stop = document.getElementById('stopDeletion');
+  if (stop) stop.addEventListener('click', stopDeletion);
 }
 
 // ============================================================================
 // Initialization
 // ============================================================================
 
-// Initialize when popup opens
-restoreState();
-checkCurrentPage();
+setupMessageListener();
 setupEventListeners();
+restoreState();
